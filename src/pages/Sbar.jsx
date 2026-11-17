@@ -1,11 +1,12 @@
 import { useState, useMemo } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { useUIStore } from '../store/uiStore'
 import { useSbar, useCreateSbar, useUpdateSbar, useDeleteSbar, useProcessSbar } from '../hooks/useSbar'
 import { useSettings } from '../hooks/useAccounts'
 import { branchCodesMatch, getBranchCodeAliases, useBranches, useBranchMap, useBranchOptions, useBranchEmailMap } from '../hooks/useBranches'
 import { useAuthStore } from '../store/authStore'
-import { uploadToDrive } from '../lib/gas'
+import { uploadToDrive, getFileContent, deleteFromDrive } from '../lib/gas'
 import { supabase } from '../lib/supabase'
 import { fmtNum, fmtCurrency, fmtDate, getUploadedAt, ROWS_PER_PAGE, sortByLatest } from '../lib/utils'
 import { sanitizeInfoHtml } from '../lib/security'
@@ -21,8 +22,38 @@ import ActionMenu from '../components/shared/ActionMenu'
 import PageHeader from '../components/shared/PageHeader'
 import { WORKFLOW_MODULES } from '../lib/workflow'
 import Swal from 'sweetalert2'
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
 
 const initialStatus = () => new URLSearchParams(window.location.search).get('status') || 'All'
+
+function base64ToBytes(value) {
+  const binary = atob(value)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+function uploadDateFields(date) {
+  const month = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', month: '2-digit' }).format(date)
+  const day = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', day: '2-digit' }).format(date)
+  const year = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', year: 'numeric' }).format(date)
+  return { month: Number(month), formatted: `${month}-${day}-${year}` }
+}
+
+async function stampSbarPdf(bytes, referenceNo, date) {
+  const pdf = await PDFDocument.load(bytes)
+  const font = await pdf.embedFont(StandardFonts.Helvetica)
+  const firstPage = pdf.getPages()[0]
+  if (!firstPage) throw new Error('The selected PDF has no pages.')
+  const { width, height } = firstPage.getSize()
+  const scale = width / 792
+  const x = width - 215 * scale
+  const y = height - 49 * scale
+  firstPage.drawRectangle({ x, y: y - 5 * scale, width: 175 * scale, height: 34 * scale, color: rgb(1, 1, 1) })
+  firstPage.drawText(referenceNo, { x: x + 3 * scale, y: y + 10 * scale, size: 11 * scale, font, color: rgb(0, 0, 0) })
+  firstPage.drawText(date, { x: x + 3 * scale, y: y - 7 * scale, size: 11 * scale, font, color: rgb(0, 0, 0) })
+  return pdf.save()
+}
 
 export default function Sbar() {
   const { canCheck, canUpload, isAdmin, isSuperAdmin, canForceDelete } = useAuthStore()
@@ -46,6 +77,7 @@ export default function Sbar() {
   const [receiverLookupOpen, setReceiverLookupOpen] = useState(false)
 
   const { data: allSbar = [], isLoading } = useSbar()
+  const queryClient = useQueryClient()
   const { data: settings } = useSettings()
   const createSbar = useCreateSbar()
   const updateSbar = useUpdateSbar()
@@ -69,13 +101,13 @@ export default function Sbar() {
     useUIStore.getState().openSendEmailModal({
       to: opEmail ? [opEmail] : [],
       subject: `${rec.type || 'SBAR'} - ${rec.giver} to ${rec.receiver}`,
-      refId: rec.uniq_id,
+      refId: rec.reference_no || rec.uniq_id,
       refType: 'SBAR',
       fileId: rec.file_id || '',
       emailDetails: {
-        title: 'SBAR details', reference: rec.uniq_id, status: rec.status || 'Pending',
+        title: 'SBAR details', reference: rec.reference_no || rec.uniq_id, status: rec.status || 'Pending',
         rows: [
-          ['Reference', rec.uniq_id], ['Status', rec.status || 'Pending'], ['Type', rec.type || 'SBAR'],
+          ['Reference', rec.reference_no || rec.uniq_id], ['Status', rec.status || 'Pending'], ['Type', rec.type || 'SBAR'],
           ['Giver', rec.giver || ''], ['Receiver', rec.receiver || ''], ['Date', rec.date || ''],
           ['Description', rec.description || ''], ['Amount', rec.amount !== null && rec.amount !== undefined ? fmtCurrency(rec.amount) : ''],
           ['Remarks', rec.remarks || ''],
@@ -324,12 +356,89 @@ export default function Sbar() {
       const file = e.target.files[0]; if (!file) return
       try {
         Swal.fire({ title: 'Uploading...', allowOutsideClick: false, didOpen: () => Swal.showLoading() })
-        const result = await uploadToDrive(file, { convertToPdf: true })
-        await supabase.from('sbar').update({ file_id: result.fileId }).eq('uniq_id', rec.uniq_id)
+        const uploadedAt = new Date()
+        const { month, formatted: uploadDate } = uploadDateFields(uploadedAt)
+        let referenceNo = rec.reference_no
+        if (!referenceNo) {
+          const { data, error } = await supabase.rpc('next_sbar_reference', { p_month: month })
+          if (error) throw error
+          referenceNo = data
+        }
+        let uploadFile = file
+        if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+          const stamped = await stampSbarPdf(await file.arrayBuffer(), referenceNo, uploadDate)
+          uploadFile = new File([stamped], file.name.replace(/\.pdf$/i, '') + '.pdf', { type: 'application/pdf' })
+        }
+        const result = await uploadToDrive(uploadFile, { convertToPdf: true })
+        const { error } = await supabase.from('sbar').update({
+          file_id: result.fileId,
+          reference_no: referenceNo,
+          file_uploaded_at: uploadedAt.toISOString(),
+        }).eq('uniq_id', rec.uniq_id)
+        if (error) throw error
         Swal.fire('Uploaded!', '', 'success')
       } catch (err) { Swal.fire('Error', err.message, 'error') }
     }
     input.click()
+  }
+
+  const handleBackfillReferences = async () => {
+    const records = allSbar
+      .filter(record => record.file_id && (!record.reference_no || !record.file_uploaded_at))
+      .sort((a, b) => (getUploadedAt(a)?.getTime() || 0) - (getUploadedAt(b)?.getTime() || 0))
+    if (!records.length) return Swal.fire('Up to date', 'All previous SBAR uploads already have reference numbers and upload dates.', 'info')
+    const confirm = await Swal.fire({
+      title: `Update ${records.length} previous upload(s)?`,
+      text: 'Each existing PDF will be stamped, saved as a replacement in Drive, and linked back to its SBAR record. Its original file will be moved to Drive trash after the replacement is saved.',
+      icon: 'question', showCancelButton: true, confirmButtonText: 'Update previous uploads',
+    })
+    if (!confirm.isConfirmed) return
+    const failures = []
+    const cleanupWarnings = []
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index]
+      Swal.fire({ title: 'Updating previous SBAR uploads', text: `${index + 1} of ${records.length}`, allowOutsideClick: false, didOpen: () => Swal.showLoading() })
+      let replacementId = ''
+      let replacementLinked = false
+      try {
+        const original = await getFileContent(record.file_id)
+        const date = record.file_uploaded_at ? new Date(record.file_uploaded_at) : (getUploadedAt(record) || new Date())
+        const { month, formatted } = uploadDateFields(date)
+        let referenceNo = record.reference_no
+        if (!referenceNo) {
+          const { data, error } = await supabase.rpc('next_sbar_reference', { p_month: month })
+          if (error) throw error
+          referenceNo = data
+        }
+        const stamped = await stampSbarPdf(base64ToBytes(original.base64), referenceNo, formatted)
+        const replacement = new File([stamped], original.name || `${record.uniq_id}.pdf`, { type: 'application/pdf' })
+        const uploaded = await uploadToDrive(replacement, { convertToPdf: false })
+        replacementId = uploaded.fileId
+        const { error } = await supabase.from('sbar').update({
+          file_id: replacementId,
+          reference_no: referenceNo,
+          file_uploaded_at: date.toISOString(),
+        }).eq('uniq_id', record.uniq_id)
+        if (error) throw error
+        replacementLinked = true
+        try { await deleteFromDrive(record.file_id) } catch {
+          cleanupWarnings.push(`${record.uniq_id}: updated; old Drive file could not be trashed`)
+        }
+      } catch (error) {
+        if (replacementId && !replacementLinked) {
+          try { await deleteFromDrive(replacementId) } catch { /* Preserve the record error. */ }
+        }
+        failures.push(`${record.uniq_id}: ${error.message || 'Could not update this upload'}`)
+      }
+    }
+    await queryClient.invalidateQueries({ queryKey: ['sbar'] })
+    if (failures.length || cleanupWarnings.length) {
+      const summary = `${records.length - failures.length} updated. ${failures.length} failed.`
+      const details = [...failures, ...cleanupWarnings].slice(0, 8).join('\n')
+      await Swal.fire('Backfill finished with notes', `${summary}${details ? `\n${details}` : ''}`, 'warning')
+    } else {
+      await Swal.fire('Completed', `${records.length} previous SBAR upload(s) now have reference numbers and stamped PDFs.`, 'success')
+    }
   }
 
   const exportCSV = () => {
@@ -359,6 +468,7 @@ export default function Sbar() {
             </>
           )}
           <button onClick={exportCSV} className="btn-secondary text-xs px-3 py-2"><i className="fas fa-file-excel mr-1 text-green-600" />Export</button>
+          {canUpload && <button onClick={handleBackfillReferences} className="btn-secondary text-xs px-3 py-2"><i className="fas fa-stamp mr-1" />Update Previous References</button>}
           {canUpload && <button onClick={() => openModal()} className="btn-primary text-xs px-3 py-2"><i className="fas fa-plus mr-1" />New SBAR</button>}
         </>}
       />
@@ -491,6 +601,7 @@ export default function Sbar() {
                 {[['created_at','Date Uploaded'],['type','Type']].map(([k,l])=>(
                   <th key={k} className={`table-th cursor-pointer sticky-header ${k === 'created_at' ? 'w-44' : 'w-32'}`} onClick={()=>handleSort(k)}>{l}<SortIcon k={k} /></th>
                 ))}
+                <th className="table-th w-36">Reference No.</th>
                 <th className="table-th w-64">Giver / Receiver</th>
                 <th className="table-th w-44">Account Titles</th>
                 <th className="table-th w-48">Description</th>
@@ -505,7 +616,7 @@ export default function Sbar() {
             <tbody>
               {isLoading ? <TableLoader /> : paged.length===0 ? <EmptyRow cols={13} /> :
                 paged.map((r, idx) => {
-                  const uploadedAt = getUploadedAt(r)
+                  const uploadedAt = r.file_uploaded_at ? new Date(r.file_uploaded_at) : getUploadedAt(r)
                   return (
                   <tr key={r.uniq_id} className="table-tr">
                     <td className="table-td"><input type="checkbox" className="rounded" checked={selected.includes(r.uniq_id)} onChange={e=>setSelected(e.target.checked?[...selected,r.uniq_id]:selected.filter(id=>id!==r.uniq_id))} /></td>
@@ -519,6 +630,7 @@ export default function Sbar() {
                       </div>
                     </td>
                     <td className="table-td"><span className="badge badge-checked text-xs">{r.type}</span></td>
+                    <td className="table-td text-xs font-semibold whitespace-nowrap">{r.reference_no || '—'}</td>
                     <td className="table-td text-sm min-w-0">
                       <div className="font-semibold truncate" title={r.giver}>{r.giver}</div>
                       <div className="flex items-center gap-1 text-gray-400 text-xs my-0.5"><i className="fas fa-arrow-down text-[9px]" /></div>
