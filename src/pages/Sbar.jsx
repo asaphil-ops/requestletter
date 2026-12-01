@@ -371,18 +371,27 @@ export default function Sbar() {
     Swal.fire({ title: 'Preparing PDF attachments...', text: `0 of ${records.length}`, allowOutsideClick: false, didOpen: () => Swal.showLoading() })
     const files = []
     const failures = []
-    for (let index = 0; index < records.length; index += 1) {
-      const record = records[index]
-      Swal.update({ text: `${index + 1} of ${records.length}` })
-      try {
-        const file = await getFileContent(record.file_id)
-        if (file.mimeType !== 'application/pdf' && !String(file.name || '').toLowerCase().endsWith('.pdf')) continue
-        const baseName = safeFileName(`${record.reference_no || record.uniq_id || 'SBAR'}_${record.giver || ''}_${record.receiver || ''}`)
-        files.push({ name: `${baseName}.pdf`, bytes: base64ToBytes(file.base64) })
-      } catch (error) {
-        failures.push(`${record.reference_no || record.uniq_id}: ${error.message || 'download failed'}`)
+    let nextIndex = 0
+    let completed = 0
+    const downloadWorker = async () => {
+      while (nextIndex < records.length) {
+        const record = records[nextIndex]
+        nextIndex += 1
+        try {
+          const file = await getFileContent(record.file_id)
+          if (file.mimeType === 'application/pdf' || String(file.name || '').toLowerCase().endsWith('.pdf')) {
+            const baseName = safeFileName(`${record.reference_no || record.uniq_id || 'SBAR'}_${record.giver || ''}_${record.receiver || ''}`)
+            files.push({ name: `${baseName}.pdf`, bytes: base64ToBytes(file.base64) })
+          }
+        } catch (error) {
+          failures.push(`${record.reference_no || record.uniq_id}: ${error.message || 'download failed'}`)
+        } finally {
+          completed += 1
+          Swal.update({ text: `${completed} of ${records.length}` })
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(4, records.length) }, () => downloadWorker()))
     if (!files.length) return Swal.fire('No PDFs found', failures.length ? failures.slice(0, 5).join('\n') : 'The filtered records do not contain PDF attachments.', 'info')
     const zip = makeZip(files)
     const url = URL.createObjectURL(zip)
