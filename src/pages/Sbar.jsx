@@ -33,6 +33,42 @@ function base64ToBytes(value) {
   return bytes
 }
 
+function makeZip(files) {
+  const encoder = new TextEncoder()
+  const crcTable = new Uint32Array(256)
+  for (let n = 0; n < 256; n += 1) {
+    let c = n
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    crcTable[n] = c >>> 0
+  }
+  const crc32 = bytes => {
+    let crc = 0xffffffff
+    for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  const u16 = value => [value & 0xff, (value >>> 8) & 0xff]
+  const u32 = value => [...u16(value), ...u16(value >>> 16)]
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+  files.forEach(file => {
+    const name = encoder.encode(file.name)
+    const crc = crc32(file.bytes)
+    const local = new Uint8Array([...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0), ...u32(crc), ...u32(file.bytes.length), ...u32(file.bytes.length), ...u16(name.length), ...u16(0), ...name, ...file.bytes])
+    const central = new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0), ...u32(crc), ...u32(file.bytes.length), ...u32(file.bytes.length), ...u16(name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset), ...name])
+    localParts.push(local)
+    centralParts.push(central)
+    offset += local.length
+  })
+  const centralSize = centralParts.reduce((size, part) => size + part.length, 0)
+  const end = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(centralSize), ...u32(offset), ...u16(0)])
+  return new Blob([...localParts, ...centralParts, end], { type: 'application/zip' })
+}
+
+function safeFileName(value) {
+  return String(value || 'SBAR').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || 'SBAR'
+}
+
 function uploadDateFields(date) {
   const month = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', month: '2-digit' }).format(date)
   const day = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', day: '2-digit' }).format(date)
@@ -49,9 +85,11 @@ async function stampSbarPdf(bytes, referenceNo, date) {
   const scale = width / 792
   const x = width - 215 * scale
   const y = height - 49 * scale
-  firstPage.drawRectangle({ x, y: y - 5 * scale, width: 175 * scale, height: 34 * scale, color: rgb(1, 1, 1) })
-  firstPage.drawText(referenceNo, { x: x + 3 * scale, y: y + 10 * scale, size: 11 * scale, font, color: rgb(0, 0, 0) })
-  firstPage.drawText(date, { x: x + 3 * scale, y: y - 7 * scale, size: 11 * scale, font, color: rgb(0, 0, 0) })
+  // The template already has clean, empty value cells for these fields. Write
+  // directly into them so the table rules and surrounding form remain visible.
+  const textColor = rgb(0.08, 0.16, 0.27)
+  firstPage.drawText(referenceNo, { x: x + 3 * scale, y: y + 10 * scale, size: 10 * scale, font, color: textColor })
+  firstPage.drawText(date, { x: x + 3 * scale, y: y - 7 * scale, size: 10 * scale, font, color: textColor })
   return pdf.save()
 }
 
@@ -221,10 +259,8 @@ export default function Sbar() {
     if (status !== 'All') arr = arr.filter(r => r.status === status)
     if (type !== 'All')   arr = arr.filter(r => r.type === type)
     if (search) arr = arr.filter(r => (r.giver + r.receiver).toLowerCase().includes(search.toLowerCase()))
-    if (dateStart && dateEnd) arr = arr.filter(r => {
-      const d = new Date(r.created_at); const s = new Date(dateStart); const e = new Date(dateEnd)
-      s.setHours(0,0,0,0); e.setHours(23,59,59,999); return d >= s && d <= e
-    })
+    if (dateStart) arr = arr.filter(r => String(r.date || '') >= dateStart)
+    if (dateEnd) arr = arr.filter(r => String(r.date || '') <= dateEnd)
     if (geoFilter.operation || geoFilter.division || geoFilter.region || geoFilter.area || geoFilter.branchCode) {
       arr = arr.filter(r => {
         const bCode = (r.giver || '').split(' - ')[0].trim().toUpperCase()
@@ -327,6 +363,36 @@ export default function Sbar() {
       setSelected([])
       Swal.fire('Deleted!', '', 'success')
     } catch (err) { Swal.fire('Error', err.message, 'error') }
+  }
+
+  const handleDownloadAttachments = async () => {
+    const records = filtered.filter(record => record.file_id)
+    if (!records.length) return Swal.fire('No attachments', 'There are no attachments in the filtered SBAR records.', 'info')
+    Swal.fire({ title: 'Preparing PDF attachments...', text: `0 of ${records.length}`, allowOutsideClick: false, didOpen: () => Swal.showLoading() })
+    const files = []
+    const failures = []
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index]
+      Swal.update({ text: `${index + 1} of ${records.length}` })
+      try {
+        const file = await getFileContent(record.file_id)
+        if (file.mimeType !== 'application/pdf' && !String(file.name || '').toLowerCase().endsWith('.pdf')) continue
+        const baseName = safeFileName(`${record.reference_no || record.uniq_id || 'SBAR'}_${record.giver || ''}_${record.receiver || ''}`)
+        files.push({ name: `${baseName}.pdf`, bytes: base64ToBytes(file.base64) })
+      } catch (error) {
+        failures.push(`${record.reference_no || record.uniq_id}: ${error.message || 'download failed'}`)
+      }
+    }
+    if (!files.length) return Swal.fire('No PDFs found', failures.length ? failures.slice(0, 5).join('\n') : 'The filtered records do not contain PDF attachments.', 'info')
+    const zip = makeZip(files)
+    const url = URL.createObjectURL(zip)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `sbar_attachments_${dateStart || 'all'}_to_${dateEnd || 'all'}.zip`
+    link.click()
+    URL.revokeObjectURL(url)
+    const note = failures.length ? ` ${failures.length} attachment(s) could not be fetched.` : ''
+    await Swal.fire('Download ready', `${files.length} PDF attachment(s) downloaded as a ZIP.${note}`, failures.length ? 'warning' : 'success')
   }
 
   const handleProcess = async (action, payload, record) => {
@@ -578,18 +644,23 @@ export default function Sbar() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3 dark:border-slate-800">
           <div>
             <div className="text-sm font-bold text-gray-900 dark:text-gray-100">SBAR Registry</div>
-            <div className="text-xs text-gray-500 dark:text-gray-400">{filtered.length} records after filters</div>
+            <div className="text-xs text-gray-500 dark:text-gray-400">{filtered.length} records after filters · {filtered.filter(record => record.file_id).length} attachments</div>
           </div>
-          <div className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-1 dark:border-slate-700 dark:bg-slate-900">
-            {['comfortable', 'compact'].map(item => (
-              <button
-                key={item}
-                onClick={() => setDensity(item)}
-                className={`rounded-md px-3 py-1 text-xs font-semibold capitalize transition ${density === item ? 'bg-white text-blue-600 shadow-sm dark:bg-slate-800 dark:text-sky-200' : 'text-gray-500 hover:text-gray-800 dark:text-slate-400 dark:hover:text-slate-100'}`}
-              >
-                {item}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <button onClick={handleDownloadAttachments} disabled={!filtered.some(record => record.file_id)} className="btn-primary h-9 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-50">
+              <i className="fas fa-download mr-1.5" />Download all PDFs
+            </button>
+            <div className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-1 dark:border-slate-700 dark:bg-slate-900">
+              {['comfortable', 'compact'].map(item => (
+                <button
+                  key={item}
+                  onClick={() => setDensity(item)}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold capitalize transition ${density === item ? 'bg-white text-blue-600 shadow-sm dark:bg-slate-800 dark:text-sky-200' : 'text-gray-500 hover:text-gray-800 dark:text-slate-400 dark:hover:text-slate-100'}`}
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
         <div className="overflow-x-auto overflow-y-auto max-h-[70vh] thick-scrollbar">
